@@ -1,0 +1,2 @@
+# book_integrity.py uses only the standard library; pytest runs the tests.
+pytest>=8
