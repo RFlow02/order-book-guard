@@ -19,9 +19,13 @@ and what happens when it is not.
 - `BookSupervisor`: a state machine per symbol: `BOOTSTRAPPING -> VALIDATING -> ACTIVE`, and `INVALID`, `RESEEDING`,
   `FAIL_STOP` on faults.
   - `seeded()` accepts a snapshot; `before_delta(head, tail)` classifies the next update range against the last
-    sequence number (contiguous, gap, overlap, backwards); `applied()` re-checks the book after the update.
+    sequence number (contiguous, gap, overlap, backwards); `applied()` re-checks the book after the update and
+    requires its `nonce` to match the range `before_delta()` accepted.
   - The book becomes `ACTIVE` after two valid updates following the snapshot. Any gap, overlap or invalid book raises
     `BookIntegrityError` and, under the default policy, moves the book to `FAIL_STOP`.
+  - A stopped book stays stopped: `applied()` refuses any update unless the book is `VALIDATING` or `ACTIVE`, and an
+    update that skipped `before_delta()` stops the book. Only an explicit `begin_reseed()` followed by a new snapshot
+    through `seeded()` can bring it back.
   - Every state change is recorded as an event and passed to listeners.
 - `RecoveryBreaker`: limits recovery attempts within a time window, with exponential backoff.
 
@@ -44,9 +48,7 @@ python example.py
 - Some details come from the exchange it was written for: `seeded()` refuses any snapshot depth other than 2000, the
   default `book_source` names a specific ccxt/MEXC feed, and `invalidate()` clears fields of the original project's
   market-state dictionary.
-- It relies on the caller following the protocol. `applied()` does not check the book's state or that the book's
-  `nonce` matches the update range, so calling it after `FAIL_STOP`, or without `before_delta()`, can make the book
-  `ACTIVE` again. `raw_book_consumable()` returns `True` for a state the supervisor never registered.
+- `raw_book_consumable()` returns `True` for a state the supervisor never registered, so register every state first.
 - The supervisor counts reseeds but does not enforce `RecoveryBreaker`; the caller must use the breaker.
 - After a transport fault `transport_healthy` stays `False` until the caller resets it.
 

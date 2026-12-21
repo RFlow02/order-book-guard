@@ -69,6 +69,7 @@ class BookStatus:
     recovery_attempts: int = 0
     seed_object_id: int | None = None
     post_seed_push_count: int = 0
+    pending_tail: int | None = None  # last sequence number of the delta accepted by before_delta(), until applied
 
 
 @dataclass(frozen=True)
@@ -170,6 +171,7 @@ class BookSupervisor:
         status = self.register(symbol)
         status.recovery_attempts += 1
         status.post_seed_push_count = 0
+        status.pending_tail = None
         self.transition(symbol, BookValidity.RESEEDING)
 
     def seeded(self, symbol, snapshot, book, depth=2000):
@@ -181,6 +183,7 @@ class BookSupervisor:
         status.nonce = snapshot['nonce']
         status.seed_object_id = id(book)
         status.post_seed_push_count = 0
+        status.pending_tail = None
         self.transition(symbol, BookValidity.VALIDATING)
 
     def fail(self, symbol, kind, reason):
@@ -203,12 +206,19 @@ class BookSupervisor:
         self.native_counts[(symbol, classification)] += 1
         if classification not in ('FIRST_OBSERVATION', 'CONTIGUOUS'):
             self.fail(symbol, FaultKind.BOOK_GAP, classification)
+        status.pending_tail = tail
         return True
 
     def applied(self, symbol, book):
         status = self.register(symbol)
+        if status.state not in (BookValidity.VALIDATING, BookValidity.ACTIVE):
+            # A stopped or unseeded book is never revived by an update: only a new seed can do that.
+            raise BookIntegrityError(symbol, status.fault_kind or FaultKind.BOOTSTRAP, f'APPLIED_WHILE_{status.state.value}')
         reason = structure_reason(book)
         if reason: self.fail(symbol, FaultKind.BOOK_CROSSED if reason == 'CROSSED' else FaultKind.BOOK_STRUCTURAL, reason)
+        if status.pending_tail is None: self.fail(symbol, FaultKind.BOOK_GAP, 'UNCHECKED_DELTA')
+        if book['nonce'] != status.pending_tail: self.fail(symbol, FaultKind.BOOK_GAP, 'NONCE_MISMATCH')
+        status.pending_tail = None
         status.nonce = book['nonce']; status.post_seed_push_count += 1
         if status.post_seed_push_count >= 2:
             status.last_valid_monotonic_ns = time.monotonic_ns()
