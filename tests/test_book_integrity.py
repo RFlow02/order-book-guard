@@ -150,6 +150,84 @@ def test_seed_with_a_depth_other_than_2000_is_refused():
     assert supervisor.books['X'].state is BookValidity.FAIL_STOP
 
 
+# --- a stopped book stays stopped ------------------------------------------------------------------------------
+
+def stopped_supervisor():
+    """Book 'X' was ACTIVE at nonce 110, then a gap moved it to FAIL_STOP."""
+    supervisor = seeded_supervisor()
+    make_active(supervisor)
+    with pytest.raises(BookIntegrityError):
+        supervisor.before_delta('X', 112, 115)
+    return supervisor
+
+
+def test_valid_updates_cannot_revive_a_stopped_book():
+    supervisor = stopped_supervisor()
+    events = supervisor.event_count
+    for nonce in (115, 120, 125):
+        with pytest.raises(BookIntegrityError) as error:
+            supervisor.applied('X', book(nonce=nonce))
+        assert error.value.reason == 'APPLIED_WHILE_FAIL_STOP' and error.value.kind is FaultKind.BOOK_GAP
+        assert supervisor.books['X'].state is BookValidity.FAIL_STOP
+        assert not supervisor.consumable('X')
+    assert supervisor.books['X'].nonce == 110          # the refused updates left no trace
+    assert supervisor.event_count == events
+
+
+def test_update_before_any_seed_is_refused():
+    supervisor = BookSupervisor()
+    with pytest.raises(BookIntegrityError) as error:
+        supervisor.applied('X', book())
+    assert error.value.reason == 'APPLIED_WHILE_BOOTSTRAPPING'
+    assert supervisor.books['X'].state is BookValidity.BOOTSTRAPPING
+
+
+def test_update_during_a_reseed_is_refused_until_the_new_seed():
+    supervisor = seeded_supervisor(book_policy=RecoveryPolicy.SYMBOL_INVALIDATE_RESEED)
+    make_active(supervisor)
+    with pytest.raises(BookIntegrityError):
+        supervisor.before_delta('X', 112, 115)
+    for state in ('INVALID', 'RESEEDING'):
+        with pytest.raises(BookIntegrityError) as error:
+            supervisor.applied('X', book(nonce=115))
+        assert error.value.reason == f'APPLIED_WHILE_{state}'
+        if state == 'INVALID': supervisor.begin_reseed('X')
+
+    snapshot = book(nonce=100)
+    supervisor.seeded('X', snapshot, snapshot)
+    make_active(supervisor)
+    assert supervisor.consumable('X')
+
+
+def test_update_not_checked_by_before_delta_stops_the_book():
+    supervisor = seeded_supervisor()
+    make_active(supervisor)
+    with pytest.raises(BookIntegrityError) as error:
+        supervisor.applied('X', book(nonce=115))
+    assert error.value.reason == 'UNCHECKED_DELTA'
+    assert supervisor.books['X'].state is BookValidity.FAIL_STOP
+
+
+def test_same_checked_update_cannot_be_applied_twice():
+    supervisor = seeded_supervisor()
+    assert supervisor.before_delta('X', 101, 105)
+    supervisor.applied('X', book(nonce=105))
+    with pytest.raises(BookIntegrityError) as error:
+        supervisor.applied('X', book(nonce=105))
+    assert error.value.reason == 'UNCHECKED_DELTA'
+    assert not supervisor.consumable('X')
+
+
+def test_book_that_does_not_match_the_checked_range_stops():
+    supervisor = seeded_supervisor()
+    make_active(supervisor)
+    assert supervisor.before_delta('X', 111, 115)
+    with pytest.raises(BookIntegrityError) as error:
+        supervisor.applied('X', book(nonce=114))
+    assert error.value.reason == 'NONCE_MISMATCH'
+    assert supervisor.books['X'].state is BookValidity.FAIL_STOP
+
+
 # --- recovery attempt limit -----------------------------------------------------------------------------------
 
 def test_recovery_attempts_are_limited_within_the_window():
